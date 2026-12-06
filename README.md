@@ -110,9 +110,9 @@ segments_majeurs = 2          # nginx 1.30 → 1.32 attend ton accord
 **L'outil ne déploie jamais de code.** Il ne reconstruit qu'avec le code déjà en service :
 
 - si le Dockerfile a changé depuis la construction de l'image qui tourne, il ne reconstruit pas ;
-- avec `depot`, il compare le commit du dépôt à celui inscrit dans l'image (étiquette OCI `org.opencontainers.image.revision`). S'ils diffèrent, il compte les commits en plus qui touchent ce qui construit ou lance ce service : son dossier, son Dockerfile, ses fichiers compose. Aucun : le code serait identique, il reconstruit. Au moins un : il s'arrête et te demande de déployer avec ton outil habituel, et le blocage se lève tout seul dès que c'est fait. Même `appliquer` refuse.
+- avec `depot`, il compare le commit du dépôt à celui inscrit dans l'image (étiquette OCI `org.opencontainers.image.revision`). S'ils diffèrent, il regarde si les commits en plus touchent ce qui construit ou lance ce service : son dossier et son Dockerfile, au moindre commit ; dans ses fichiers compose, seulement son propre bloc et ce qui est hors de `services:` (réseaux, volumes, extensions `x-…`). Rien de tout cela : le code serait identique, il reconstruit. Sinon, il s'arrête et te demande de déployer avec ton outil habituel, et le blocage se lève tout seul dès que c'est fait. Même `appliquer` refuse.
 
-Exemple : un outil de déploiement qui récupère tout le dépôt mais ne reconstruit que le site. L'api n'est bloquée que si les nouveaux commits touchent l'api.
+Exemple : un outil de déploiement qui récupère tout le dépôt mais ne reconstruit que le site. L'api n'est bloquée que si les nouveaux commits touchent l'api. Un commentaire ou un réglage ajouté dans le bloc d'un autre service du même fichier compose ne la bloque pas non plus. Si l'outil ne reconnaît pas la structure du fichier (`services` écrit sur une ligne, ancre YAML définie dans le bloc d'un autre service), il compare le fichier entier, par prudence.
 
 Git sert à cette comparaison : celui de la machine, ou à défaut un conteneur `alpine/git` jetable, sans réseau et avec le dépôt en lecture seule. Sans aucun des deux, l'outil ne reconstruit pas.
 

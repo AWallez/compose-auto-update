@@ -28,6 +28,34 @@ REVISION = construction.REVISION
 COMMIT = "1dd7e92" + "a" * 33
 AUTRE_COMMIT = "b32e021" + "b" * 33
 GIT = "compose_auto_update.construction.commits_touchant"
+CONTENU = "compose_auto_update.construction.contenu_au_commit"
+
+# Le compose du portfolio, en plus court : un service construit et un ntfy.
+COMPOSE = """\
+x-commun: &commun
+  restart: unless-stopped
+
+services:
+  web:
+    <<: *commun
+    build:
+      context: ../frontend
+      args:
+        GIT_SHA: ${GIT_SHA:-unknown}
+  ntfy:
+    image: binwiederhier/ntfy
+    environment:
+      NTFY_BEHIND_PROXY: "true"
+
+networks:
+  default:
+    name: portfolio
+"""
+
+
+def compose_au_commit(avant, apres):
+    """Imite `contenu_au_commit` : le compose `avant` au commit de l'image, `apres` au dépôt."""
+    return lambda depot, commit, chemin: avant if commit == COMMIT else apres
 
 DOCKERFILE_WEB = """\
 FROM node:22-alpine AS build
@@ -309,11 +337,12 @@ class CommitDeLImageReconstruite(unittest.TestCase):
 class GardeFouDuCode(unittest.TestCase):
     def test_commits_en_plus_qui_touchent_le_service_bloquent(self):
         moteur, docker = monter_web(nginx=("sha256:nginx-b", "1.30.6"), commit_depot=AUTRE_COMMIT)
-        with mock.patch(GIT, return_value=2) as git:
+        with mock.patch(GIT, return_value=2) as git, mock.patch(CONTENU, return_value=COMPOSE):
             bilan = moteur.passe()
         depot_, depuis, jusqu_a, chemins = git.call_args[0]
         self.assertEqual((depuis, jusqu_a), (COMMIT, AUTRE_COMMIT))
-        self.assertEqual(chemins, ["frontend", "frontend/Dockerfile", "infra/docker-compose.yml"])
+        # le compose n'est plus compté commit par commit : on compare le bloc du service
+        self.assertEqual(chemins, ["frontend", "frontend/Dockerfile"])
         self.assertFalse(constructions(docker))
         blocage = moteur.etat.blocage("web")
         self.assertEqual(blocage["raison"], "code")
@@ -321,7 +350,7 @@ class GardeFouDuCode(unittest.TestCase):
         self.assertIn("b32e021", blocage["message"])
         self.assertIn("déploie", bilan.avertissements[0][1])
         # ⚠️ même ta demande depuis la page ne déploie pas de code
-        with mock.patch(GIT, return_value=2):
+        with mock.patch(GIT, return_value=2), mock.patch(CONTENU, return_value=COMPOSE):
             bilan = moteur.appliquer("web")
         self.assertFalse(constructions(docker))
         self.assertIn("reconstruction refusée", bilan.erreurs[0][1])
@@ -330,10 +359,71 @@ class GardeFouDuCode(unittest.TestCase):
         # « deploy.sh api » a récupéré un commit qui ne touche que l'api : le site
         # se reconstruit, et garde SON commit d'origine
         moteur, docker = monter_web(nginx=("sha256:nginx-b", "1.30.6"), commit_depot=AUTRE_COMMIT)
-        with mock.patch(GIT, return_value=0):
+        with mock.patch(GIT, return_value=0), mock.patch(CONTENU, return_value=COMPOSE):
             bilan = moteur.passe()
         self.assertEqual(constructions(docker), [f"construire web {{'GIT_SHA': '{COMMIT}'}}"])
         self.assertEqual(len(bilan.mis_a_jour), 1)
+
+    def test_compose_modifie_ailleurs_que_le_service_ne_bloque_pas(self):
+        # cas vécu le 06/12/2026 : un commentaire et un réglage dans le bloc de ntfy
+        # bloquaient l'api et l'admin du portfolio, dont rien n'avait changé
+        apres = COMPOSE.replace(
+            '      NTFY_BEHIND_PROXY: "true"\n',
+            '      NTFY_BEHIND_PROXY: "true"\n      # interface cachée côté internet\n'
+            '      NTFY_WEB_ROOT: disable\n')
+        moteur, docker = monter_web(nginx=("sha256:nginx-b", "1.30.6"), commit_depot=AUTRE_COMMIT)
+        with mock.patch(GIT, return_value=0), \
+                mock.patch(CONTENU, side_effect=compose_au_commit(COMPOSE, apres)):
+            moteur.passe()
+        self.assertEqual(constructions(docker), [f"construire web {{'GIT_SHA': '{COMMIT}'}}"])
+        self.assertIsNone(moteur.etat.blocage("web"))
+
+    def test_definition_du_service_changee_bloque(self):
+        apres = COMPOSE.replace("GIT_SHA: ${GIT_SHA:-unknown}",
+                                "GIT_SHA: ${GIT_SHA:-unknown}\n        MODE: prod")
+        moteur, docker = monter_web(nginx=("sha256:nginx-b", "1.30.6"), commit_depot=AUTRE_COMMIT)
+        with mock.patch(GIT, return_value=0), \
+                mock.patch(CONTENU, side_effect=compose_au_commit(COMPOSE, apres)):
+            moteur.passe()
+        self.assertFalse(constructions(docker))
+        blocage = moteur.etat.blocage("web")
+        self.assertEqual(blocage["raison"], "code")
+        self.assertIn("la définition du service web a changé dans infra/docker-compose.yml",
+                      blocage["message"])
+        self.assertNotIn("commit(s) non déployé(s)", blocage["message"])
+
+    def test_reseau_commun_change_bloque(self):
+        # hors de `services:`, tout peut toucher le service : on le compte
+        apres = COMPOSE.replace("name: portfolio", "name: portfolio-v2")
+        moteur, docker = monter_web(nginx=("sha256:nginx-b", "1.30.6"), commit_depot=AUTRE_COMMIT)
+        with mock.patch(GIT, return_value=0), \
+                mock.patch(CONTENU, side_effect=compose_au_commit(COMPOSE, apres)):
+            moteur.passe()
+        self.assertFalse(constructions(docker))
+        self.assertEqual(moteur.etat.blocage("web")["raison"], "code")
+
+    def test_compose_que_git_ne_suit_pas_ignore(self):
+        # un docker-compose.override.yml propre à la machine : pas d'historique
+        moteur, docker = monter_web(nginx=("sha256:nginx-b", "1.30.6"), commit_depot=AUTRE_COMMIT)
+        with mock.patch(GIT, return_value=0), mock.patch(CONTENU, return_value=None):
+            moteur.passe()
+        self.assertEqual(len(constructions(docker)), 1)
+
+    def test_compose_apparu_bloque(self):
+        moteur, docker = monter_web(nginx=("sha256:nginx-b", "1.30.6"), commit_depot=AUTRE_COMMIT)
+        with mock.patch(GIT, return_value=0), \
+                mock.patch(CONTENU, side_effect=compose_au_commit(None, COMPOSE)):
+            moteur.passe()
+        self.assertFalse(constructions(docker))
+        self.assertEqual(moteur.etat.blocage("web")["raison"], "code")
+
+    def test_lecture_du_compose_impossible_dans_le_doute_on_ne_reconstruit_pas(self):
+        moteur, docker = monter_web(nginx=("sha256:nginx-b", "1.30.6"), commit_depot=AUTRE_COMMIT)
+        with mock.patch(GIT, return_value=0), \
+                mock.patch(CONTENU, side_effect=ErreurCommande(["git"], 128, "bad object")):
+            moteur.passe()
+        self.assertFalse(constructions(docker))
+        self.assertIn("comparaison des deux est impossible", moteur.etat.blocage("web")["message"])
 
     def test_sans_git_dans_le_doute_on_ne_reconstruit_pas(self):
         moteur, docker = monter_web(nginx=("sha256:nginx-b", "1.30.6"), commit_depot=AUTRE_COMMIT)
@@ -344,7 +434,7 @@ class GardeFouDuCode(unittest.TestCase):
 
     def test_le_deploiement_leve_le_blocage_tout_seul(self):
         moteur, docker = monter_web(nginx=("sha256:nginx-b", "1.30.6"), commit_depot=AUTRE_COMMIT)
-        with mock.patch(GIT, return_value=2):
+        with mock.patch(GIT, return_value=2), mock.patch(CONTENU, return_value=COMPOSE):
             moteur.passe()
         docker.deployer(AUTRE_COMMIT, **{NGINX: ("sha256:nginx-b", "1.30.6"),
                                          NODE: ("sha256:node-a", "22.23.3")})
@@ -602,6 +692,60 @@ class SanteSansRedirection(unittest.TestCase):
             serveur.shutdown()
             serveur.server_close()
         self.assertTrue(ok, raison)
+
+
+class PartieDuService(unittest.TestCase):
+    """Ce qui, dans un fichier compose, peut changer un service donné."""
+
+    def partie(self, texte, service="web"):
+        return construction.partie_du_service(texte, service)
+
+    def test_garde_le_bloc_du_service_et_ce_qui_est_hors_de_services(self):
+        partie = self.partie(COMPOSE)
+        self.assertIn("context: ../frontend", partie)
+        self.assertIn("x-commun: &commun", partie)        # extension dont il hérite
+        self.assertIn("name: portfolio", partie)          # réseau commun
+        self.assertNotIn("ntfy", partie)
+
+    def test_commentaires_et_lignes_vides_ignores(self):
+        apres = COMPOSE.replace("    build:\n", "    # construit sur place\n\n    build:\n")
+        self.assertEqual(self.partie(COMPOSE), self.partie(apres))
+
+    def test_un_autre_service_ignore(self):
+        apres = COMPOSE.replace("image: binwiederhier/ntfy", "image: binwiederhier/ntfy:v2")
+        self.assertEqual(self.partie(COMPOSE), self.partie(apres))
+
+    def test_son_bloc_compte(self):
+        apres = COMPOSE.replace("context: ../frontend", "context: ../front")
+        self.assertNotEqual(self.partie(COMPOSE), self.partie(apres))
+
+    def test_l_extension_dont_il_herite_compte(self):
+        apres = COMPOSE.replace("restart: unless-stopped", "restart: always")
+        self.assertNotEqual(self.partie(COMPOSE), self.partie(apres))
+
+    def test_texte_sur_plusieurs_lignes_garde_meme_ses_dieses(self):
+        # « # » au début d'une ligne d'un texte « | » n'est pas un commentaire
+        avant = COMPOSE.replace("    build:\n", "    command: |\n      echo début\n      # étape 1\n    build:\n")
+        apres = avant.replace("# étape 1", "# étape 2")
+        self.assertIn("# étape 1", self.partie(avant))
+        self.assertNotEqual(self.partie(avant), self.partie(apres))
+
+    def test_service_absent_rien_de_sur(self):
+        self.assertIsNone(self.partie(COMPOSE, "admin"))
+
+    def test_style_compact_rien_de_sur(self):
+        self.assertIsNone(self.partie("services: {web: {image: nginx}}\n"))
+
+    def test_ancre_dans_un_autre_service_rien_de_sur(self):
+        # web hérite d'un morceau défini dans le bloc de ntfy : on ne peut pas
+        # ignorer ce bloc, donc on renonce au découpage
+        texte = COMPOSE.replace("    environment:\n", "    environment: &env\n") \
+                       .replace("    build:\n", "    environment: *env\n    build:\n")
+        self.assertIsNone(self.partie(texte))
+
+    def test_etoile_d_un_texte_n_est_pas_un_alias(self):
+        texte = COMPOSE.replace("    build:\n", '    command: ["sh", "-c", "ls */logs"]\n    build:\n')
+        self.assertIsNotNone(self.partie(texte))
 
 
 if __name__ == "__main__":

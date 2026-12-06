@@ -327,8 +327,10 @@ class Moteur:
         suivi["version"] = self._libelle(finale, bases[finale]["version"]) if finale else None
         suivi["empreinte"] = None
 
-        # Ce qui construit ET lance ce service : son dossier, son Dockerfile, ses fichiers compose
-        code = self._code_modifie(cc, texte, releve, etiquettes, [contexte, chemin, *actuel.fichiers])
+        # Ce qui construit ET lance ce service : son dossier, son Dockerfile, et
+        # dans ses fichiers compose, ce qui le concerne
+        code = self._code_modifie(cc, texte, releve, etiquettes, [contexte, chemin],
+                                  actuel.fichiers, actuel.service)
         blocage = self.etat.blocage(cc.nom)
         if blocage and blocage["raison"] == "code" and not code:
             self.etat.debloquer(cc.nom)       # le code a été redéployé : plus d'obstacle
@@ -405,7 +407,7 @@ class Moteur:
         except ErreurCommande:
             return None
 
-    def _code_modifie(self, cc, texte, releve, etiquettes, chemins):
+    def _code_modifie(self, cc, texte, releve, etiquettes, chemins, compose=(), service=""):
         """Pourquoi la reconstruction ne serait pas identique, ou "" si elle le serait.
 
         ⚠️ C'EST LA GARANTIE QUE L'OUTIL NE DÉPLOIE JAMAIS DE CODE. Il ne change
@@ -413,7 +415,10 @@ class Moteur:
 
         Le dépôt peut être en avance sur l'image : un « deploy.sh web » récupère
         tout le dépôt mais ne reconstruit que le site. Ce n'est un obstacle pour
-        l'api que si les commits en plus touchent ce qui la construit ou la lance.
+        l'api que si les commits en plus touchent ce qui la construit ou la lance :
+        son dossier et son Dockerfile (le moindre commit compte), et dans ses
+        fichiers compose, son propre bloc et ce qui est hors de `services:`
+        (voir `construction.partie_du_service`).
         """
         if construction.empreinte_texte(texte) != releve["dockerfile"]:
             return "le Dockerfile a changé depuis la construction de l'image en service"
@@ -432,17 +437,40 @@ class Moteur:
         if not depot:
             return f"impossible de lire le commit du dépôt {cc.depot}"
 
-        suivis = self._relatifs(cc.depot, chemins)
+        suivis = self._relatifs(cc.depot, chemins) or ["."]
+        fichiers_compose = [f for f in self._relatifs(cc.depot, compose) if f not in suivis]
         ecart = f"dépôt au commit {depot[:7]}, image au commit {en_service[:7]}"
         try:
             nombre = construction.commits_touchant(cc.depot, en_service, depot, suivis)
+            changes = [f for f in fichiers_compose
+                       if self._definition_changee(cc.depot, en_service, depot, f, service)]
         except (ErreurCommande, OSError, ValueError) as erreur:
             # ⚠️ Dans le doute, on ne reconstruit pas : sans git, pas de comparaison.
             journal.warning("%s : comparaison des commits impossible : %s", cc.nom, erreur)
             return f"{ecart}, et la comparaison des deux est impossible (git indisponible ?)"
-        if nombre == 0:
+        if not nombre and not changes:
             return ""      # les commits en plus ne touchent pas ce service
-        return f"{nombre} commit(s) non déployé(s) touchent {', '.join(suivis)} ({ecart})"
+        raisons = []
+        if nombre:
+            raisons.append(f"{nombre} commit(s) non déployé(s) touchent {', '.join(suivis)}")
+        if changes:
+            raisons.append(f"la définition du service {service or cc.nom} a changé "
+                           f"dans {', '.join(changes)}")
+        return f"{' ; '.join(raisons)} ({ecart})"
+
+    @staticmethod
+    def _definition_changee(depot, avant, apres, chemin, service):
+        """Vrai si ce qui concerne `service` dans ce fichier compose diffère entre les deux commits.
+
+        ⚠️ Fichier apparu ou disparu, ou structure non reconnue : changé, par prudence.
+        """
+        textes = [construction.contenu_au_commit(depot, commit, chemin) for commit in (avant, apres)]
+        if textes[0] == textes[1]:
+            return False
+        if None in textes:
+            return True
+        parties = [construction.partie_du_service(t, service) for t in textes]
+        return None in parties or parties[0] != parties[1]
 
     @staticmethod
     def _relatifs(depot, chemins):
@@ -454,7 +482,7 @@ class Moteur:
                 relatifs.append(Path(chemin).relative_to(racine).as_posix())
             except ValueError:
                 continue
-        return list(dict.fromkeys(relatifs)) or ["."]
+        return list(dict.fromkeys(relatifs))
 
     def _variables(self, n):
         """Les variables de construction. « label:X » reprend l'étiquette X de l'image en service.

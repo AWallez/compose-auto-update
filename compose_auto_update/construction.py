@@ -128,12 +128,8 @@ def depot_de(dossier):
     return None
 
 
-def commits_touchant(depot, depuis, jusqu_a, chemins):
-    """Combien de commits, entre `depuis` et `jusqu_a`, touchent ces chemins.
-
-    C'est la question qui compte : un commit qui ne modifie que le site ne
-    change rien à ce qui construit l'api. Zéro veut dire que reconstruire
-    maintenant donne exactement le code de l'image en service.
+def _git(depot):
+    """Le début de toute commande git sur ce dépôt.
 
     ⚠️ Le git de la machine s'il existe ; sinon celui d'un conteneur jetable
     (image alpine/git, déjà présente), sans réseau et avec le dépôt en lecture
@@ -146,6 +142,89 @@ def commits_touchant(depot, depuis, jusqu_a, chemins):
                     "--volume", f"{depot}:/depot:ro", "alpine/git"]
         racine = "/depot"
     # safe.directory : le dépôt appartient à un autre utilisateur que root
-    sortie = executer([*commande, "-c", f"safe.directory={racine}", "-C", racine,
-                       "rev-list", "--count", f"{depuis}..{jusqu_a}", "--", *chemins], delai=120)
+    return [*commande, "-c", f"safe.directory={racine}", "-C", racine]
+
+
+def commits_touchant(depot, depuis, jusqu_a, chemins):
+    """Combien de commits, entre `depuis` et `jusqu_a`, touchent ces chemins.
+
+    C'est la question qui compte : un commit qui ne modifie que le site ne
+    change rien à ce qui construit l'api. Zéro veut dire que reconstruire
+    maintenant donne exactement le code de l'image en service.
+    """
+    sortie = executer([*_git(depot), "rev-list", "--count", f"{depuis}..{jusqu_a}",
+                       "--", *chemins], delai=120)
     return int(sortie.strip())
+
+
+def contenu_au_commit(depot, commit, chemin):
+    """Le texte de `chemin` (relatif au dépôt) à ce commit, ou None si git ne l'y suit pas.
+
+    ⚠️ Un fichier que git ne suit pas, comme un docker-compose.override.yml
+    propre à chaque machine, n'a pas d'historique : None aux deux bouts, donc
+    rien qui puisse différer. `rev-list` le comptait déjà pour zéro.
+    """
+    git = _git(depot)
+    if not executer([*git, "ls-tree", "--name-only", commit, "--", chemin], delai=120).strip():
+        return None
+    return executer([*git, "show", f"{commit}:{chemin}"], delai=120)
+
+
+# Une ligne qui ouvre un texte sur plusieurs lignes : « clé: | », « clé: >- », « - | ».
+_BLOC_SCALAIRE = re.compile(r"(?:^-|:)\s*[|>][-+0-9]*\s*(?:#.*)?$")
+_ANCRE = re.compile(r"&([\w.-]+)")
+_ALIAS = re.compile(r"(?:^|[\s\[{,:-])\*(\w[\w.-]*)")
+
+
+def partie_du_service(texte, service):
+    """Ce qui, dans un fichier compose, peut changer ce service, ou None.
+
+    C'est son propre bloc sous `services:`, et tout ce qui est hors de
+    `services:` : réseaux, volumes, extensions `x-…`, dont il peut dépendre.
+    Les lignes vides et les commentaires n'en font pas partie. Un commentaire,
+    ou le bloc d'un autre service, ne change ni l'image ni le conteneur de
+    celui-ci ; un commit qui ne touche que cela ne doit donc pas bloquer sa
+    reconstruction. Cas vécu le 06/12/2026 : un commentaire ajouté dans le bloc
+    de ntfy bloquait l'api et l'admin du portfolio.
+
+    ⚠️ None quand la structure n'est pas reconnue : `services` en style compact
+    (« services: {…} »), service absent, ou alias vers une ancre définie dans
+    le bloc d'un autre service. L'appelant compare alors le fichier entier, par
+    prudence. Le contenu d'un texte sur plusieurs lignes est gardé tel quel,
+    même ses lignes qui commencent par « # » : ce n'est pas un commentaire.
+    """
+    gardees, trouve = [], False
+    dans_services, garder, niveau, scalaire = False, True, None, None
+    for ligne in texte.splitlines():
+        nue = ligne.strip()
+        retrait = len(ligne) - len(ligne.lstrip())
+        if scalaire is not None:
+            if not nue or retrait > scalaire:
+                if garder:
+                    gardees.append(ligne.rstrip())
+                continue
+            scalaire = None
+        if not nue or nue.startswith("#"):
+            continue
+        if retrait == 0:
+            dans_services = re.fullmatch(r"services\s*:\s*(?:#.*)?", nue) is not None
+            if not dans_services and re.match(r"services\s*:", nue):
+                return None                  # style compact : on ne sait pas découper
+            garder, niveau = not dans_services, None
+        elif dans_services:
+            niveau = retrait if niveau is None else niveau
+            if retrait < niveau:
+                return None                  # retrait incohérent : on ne devine pas
+            if retrait == niveau:
+                garder = nue.split(":", 1)[0].strip().strip("\"'") == service
+                trouve = trouve or garder
+        if garder:
+            gardees.append(ligne.rstrip())
+        if _BLOC_SCALAIRE.search(nue):
+            scalaire = retrait
+    if not trouve:
+        return None
+    partie = "\n".join(gardees)
+    if set(_ALIAS.findall(partie)) - set(_ANCRE.findall(partie)):
+        return None                          # l'ancre est dans le bloc d'un autre service
+    return partie
